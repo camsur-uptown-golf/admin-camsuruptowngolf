@@ -1,5 +1,5 @@
-import type { Value } from "@libsql/client";
-import { db, type SiteStore } from "./db.ts";
+import type { DocumentData } from "firebase-admin/firestore";
+import { db, rowOf } from "./db.ts";
 import type {
   Booking,
   BookingStatus,
@@ -14,47 +14,33 @@ import type {
 } from "./types.ts";
 
 /**
- * Binabasa ng admin ang MISMONG datos ng site (Turso, o ang mga SQLite file
- * sa `data/` ng camsuruptowngolf — tingnan ang db.ts), kaya lumalabas agad
- * dito ang bawat pasa ng form — walang sync, walang kopya.
+ * Binabasa ng admin ang MISMONG datos ng site sa Firestore (tingnan ang
+ * db.ts), kaya lumalabas agad dito ang bawat pasa ng form — walang sync,
+ * walang kopya.
  *
- * Ang site (src/lib) ang may-ari ng schema. Kapag wala pang file o talahanayan,
- * walang laman ang listahan sa halip na mag-error.
+ * Ang site ang sumusulat ng mga ito. Kapag wala pang laman ang collection,
+ * walang laman ang listahan.
  */
 
-export { SITE_DATA_DIR } from "./db.ts";
+const COLLECTIONS: Record<EditableKind, string> = { bookings: "availability_requests", callbacks: "callback_requests" };
 
-const TABLES: Record<EditableKind, string> = { bookings: "availability_requests", callbacks: "callback_requests" };
+type Row = DocumentData;
 
-type Row = Record<string, Value>;
-
-/* Ang talahanayang nakita na ay hindi na muling hinahanap (isang hintay na
-   mas kaunti sa Turso); ang wala pa ay sinusuri ulit sa susunod. */
-const tableCache = globalThis as unknown as { __siteTables?: Set<string> };
-const knownTables = (tableCache.__siteTables ??= new Set());
-
-async function hasTable(store: SiteStore, table: string): Promise<boolean> {
-  const client = db(store);
-  if (!client) return false;
-  const key = `${store}:${table}`;
-  if (knownTables.has(key)) return true;
-  const result = await client.execute({ sql: "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", args: [table] });
-  if (result.rows.length > 0) knownTables.add(key);
-  return result.rows.length > 0;
+/** Pinakabago muna. Wala sa listahan ang document na walang `created_at`. */
+async function latest(collection: string, limit: number): Promise<Row[]> {
+  const snap = await db().collection(collection).orderBy("created_at", "desc").limit(limit).get();
+  return snap.docs.map(rowOf);
 }
 
-async function all(store: SiteStore, table: string, sql: string): Promise<Row[]> {
-  const client = db(store);
-  if (!client || !(await hasTable(store, table))) return [];
-  return (await client.execute(sql)).rows as unknown as Row[];
-}
+const str = (value: unknown) => (value === null || value === undefined ? "" : String(value));
+const strOrNull = (value: unknown) => (value === null || value === undefined ? null : String(value));
 
-const str = (value: Value) => (value === null || value === undefined ? "" : String(value));
-const strOrNull = (value: Value) => (value === null || value === undefined ? null : String(value));
-
-function parseJson<T>(text: Value, fallback: T): T {
+/** JSON na text (galing sa lumang SQL) o mismong object/array (Firestore). */
+function parseJson<T>(value: unknown, fallback: T): T {
+  if (value === null || value === undefined) return fallback;
+  if (typeof value !== "string") return value as T;
   try {
-    return JSON.parse(str(text)) as T;
+    return JSON.parse(value) as T;
   } catch {
     return fallback;
   }
@@ -71,14 +57,7 @@ const VILLA_NAMES: Record<string, string> = { villas: "Villas", dwell: "Dwell", 
  */
 export async function listTeeTimes(): Promise<TeeTime[]> {
   const now = new Date().toISOString();
-  const rows = await all(
-    "reservations",
-    "tee_reservations",
-    `SELECT id, code, created_at, date, tee, time, holes, players, player_names, contact_name, contact_email,
-            contact_phone, member_id, addons, villa_slug, amount_total, amount_deposit, status, hold_expires_at,
-            payment_ref, paid_at
-       FROM tee_reservations ORDER BY created_at DESC LIMIT 5000`,
-  );
+  const rows = await latest("tee_reservations", 5000);
   return rows.map((r) => {
     const addons = parseJson<Record<string, number>>(r.addons, {});
     const status = str(r.status) as TeeStatus;
@@ -96,13 +75,13 @@ export async function listTeeTimes(): Promise<TeeTime[]> {
       contactName: str(r.contact_name),
       email: str(r.contact_email),
       mobile: str(r.contact_phone),
-      memberId: r.member_id === null ? null : Number(r.member_id),
+      memberId: r.member_id === null || r.member_id === undefined ? null : Number(r.member_id),
       addons: Object.entries(addons)
         .filter(([, qty]) => qty > 0)
         .map(([id, qty]) => ({ name: ADDON_NAMES[id] ?? id, qty })),
       villa: villa ? (VILLA_NAMES[villa] ?? villa) : null,
-      amountTotal: Number(r.amount_total),
-      amountDeposit: Number(r.amount_deposit),
+      amountTotal: Number(r.amount_total ?? 0),
+      amountDeposit: Number(r.amount_deposit ?? 0),
       status: status === "held" && str(r.hold_expires_at) < now ? "expired" : status,
       holdExpiresAt: str(r.hold_expires_at),
       paymentRef: strOrNull(r.payment_ref),
@@ -112,27 +91,25 @@ export async function listTeeTimes(): Promise<TeeTime[]> {
 }
 
 export async function listBookings(): Promise<Booking[]> {
-  const rows = await all("inquiries", "availability_requests", "SELECT * FROM availability_requests ORDER BY created_at DESC LIMIT 5000");
-  return rows.map(
-    (r) => ({
-      id: Number(r.id),
-      createdAt: str(r.created_at),
-      accommodationSlug: str(r.accommodation_slug),
-      accommodationTitle: str(r.accommodation_title),
-      preferredDate: str(r.preferred_date),
-      guests: Number(r.guests),
-      firstName: str(r.first_name),
-      lastName: str(r.last_name),
-      email: str(r.email),
-      mobile: str(r.mobile),
-      message: strOrNull(r.message),
-      status: str(r.status) as BookingStatus,
-    }),
-  );
+  const rows = await latest("availability_requests", 5000);
+  return rows.map((r) => ({
+    id: Number(r.id),
+    createdAt: str(r.created_at),
+    accommodationSlug: str(r.accommodation_slug),
+    accommodationTitle: str(r.accommodation_title),
+    preferredDate: str(r.preferred_date),
+    guests: Number(r.guests ?? 0),
+    firstName: str(r.first_name),
+    lastName: str(r.last_name),
+    email: str(r.email),
+    mobile: str(r.mobile),
+    message: strOrNull(r.message),
+    status: (str(r.status) || "new") as BookingStatus,
+  }));
 }
 
 export async function listCallbacks(): Promise<Callback[]> {
-  const rows = await all("inquiries", "callback_requests", "SELECT * FROM callback_requests ORDER BY created_at DESC LIMIT 5000");
+  const rows = await latest("callback_requests", 5000);
   return rows.map((r) => ({
     id: Number(r.id),
     createdAt: str(r.created_at),
@@ -142,32 +119,23 @@ export async function listCallbacks(): Promise<Callback[]> {
     mobile: str(r.mobile),
     postalCode: strOrNull(r.postal_code),
     interest: str(r.interest),
-    guests: Number(r.guests),
+    guests: Number(r.guests ?? 0),
     timeframe: str(r.timeframe),
     callWindows: str(r.call_windows),
     question: strOrNull(r.question),
     context: strOrNull(r.context),
-    status: str(r.status) as CallbackStatus,
+    status: (str(r.status) || "new") as CallbackStatus,
   }));
 }
 
 export async function listSubscribers(): Promise<Subscriber[]> {
-  const rows = await all(
-    "inquiries",
-    "subscribers",
-    "SELECT id, created_at, email, consented FROM subscribers ORDER BY created_at DESC LIMIT 20000",
-  );
+  const rows = await latest("subscribers", 20000);
   return rows.map((r) => ({ id: Number(r.id), createdAt: str(r.created_at), email: str(r.email), consented: Boolean(r.consented) }));
 }
 
 /** Walang password hash — hindi kailanman lumalabas iyon sa admin. */
 export async function listMembers(): Promise<Member[]> {
-  const rows = await all(
-    "members",
-    "members",
-    `SELECT id, email, first_name, last_name, mobile, created_at, last_login_at
-       FROM members ORDER BY created_at DESC LIMIT 20000`,
-  );
+  const rows = await latest("members", 20000);
   return rows.map((r) => ({
     id: Number(r.id),
     createdAt: str(r.created_at),
@@ -180,7 +148,7 @@ export async function listMembers(): Promise<Member[]> {
 }
 
 export async function dashboardData(): Promise<DashboardData> {
-  /* Sabay-sabay, para isang hintay lang sa Turso. */
+  /* Sabay-sabay, para isang hintay lang sa Firestore. */
   const [teetimes, bookings, callbacks, subscribers, members] = await Promise.all([
     listTeeTimes(),
     listBookings(),
@@ -193,9 +161,14 @@ export async function dashboardData(): Promise<DashboardData> {
 
 /** `true` kapag may nabago. Ang `kind` at `status` ay sinuri na ng tumawag. */
 export async function setStatus(kind: EditableKind, id: number, status: string): Promise<boolean> {
-  const client = db("inquiries");
-  if (!client || !(await hasTable("inquiries", TABLES[kind]))) return false;
-  /* Galing sa nakapirming mapa ang pangalan ng talahanayan, hindi sa request. */
-  const result = await client.execute({ sql: `UPDATE ${TABLES[kind]} SET status = ? WHERE id = ?`, args: [status, id] });
-  return Number(result.rowsAffected) > 0;
+  /* Galing sa nakapirming mapa ang pangalan ng collection, hindi sa request. */
+  const ref = db().collection(COLLECTIONS[kind]).doc(String(id));
+  try {
+    await ref.update({ status });
+    return true;
+  } catch (error) {
+    /* 5 = NOT_FOUND: walang ganoong record. */
+    if ((error as { code?: number }).code === 5) return false;
+    throw error;
+  }
 }

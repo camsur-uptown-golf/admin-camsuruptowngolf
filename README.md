@@ -40,35 +40,26 @@ scripts/reset-password.ts
 
 ## Where the data comes from
 
-**With `TURSO_DATABASE_URL` set (in `.env.local`, or on Vercel):** one shared
-Turso database for the website, mobile app, and admin. Copy `.env.example` to
-`.env.local` and fill in the URL and token (the same ones the website uses).
+One shared **Firebase Firestore** database for the website, mobile app, and
+admin: project `camsur-uptown-golf-e6baf`, region Tokyo (`asia-northeast1`).
+Collections keep the old table and column names (`tee_reservations`,
+`created_at`, …) and records keep numeric ids (from `_counters`).
 
-**Without it:** it reads the site's SQLite files from the sibling folder:
+The admin finds its Firebase key in this order:
 
-```
-Documents/
-  camsuruptowngolf/        ← the website (data/*.sqlite)
-  admin-camsuruptowngolf/  ← this repo
-```
+1. `FIRESTORE_EMULATOR_HOST` set → the local Firestore emulator, no key needed
+2. `FIREBASE_SERVICE_ACCOUNT` → the service account JSON itself, or base64 of it
+3. `firebase-service-account.json` in this folder (local; it is gitignored)
 
-If the site lives somewhere else:
-
-```bash
-SITE_DATA_DIR=/path/to/camsuruptowngolf/data npm run dev
-```
-
-Admin accounts live in the `admins` table — in Turso, or in this folder's own
-`data/admin.sqlite` when running locally.
+Admin accounts live in the `admins` collection, sessions in `admin_sessions`.
 **Forgot your password?** Run `npm run reset-password` and type a new one. It
-also shows your username. (It reads `.env.local`, so when Turso is set there,
-the Turso account is the one that changes.)
+also shows your username.
 
 ## On Vercel
 
-Under Project → Settings → Environment Variables, add `TURSO_DATABASE_URL`
-and `TURSO_AUTH_TOKEN`. The session cookie is secure over HTTPS. On first
-open, if Turso has no admin yet, you'll see "Create the first admin" — do this
-right after deploying (or locally first, with `.env.local` pointed at Turso).
+Under Project → Settings → Environment Variables, add `FIREBASE_SERVICE_ACCOUNT`
+(paste the whole service account JSON). The session cookie is secure over
+HTTPS. On first open, if Firestore has no admin yet, you'll see "Create the
+first admin".
 
 Requires Node.js 22.18 or later.

@@ -1,13 +1,13 @@
-import type { Client, Row } from "@libsql/client";
-import { db } from "./db.ts";
+import type { DocumentData } from "firebase-admin/firestore";
+import { db, nextId, rowOf } from "./db.ts";
 
 /**
  * Events at members' offers ng member app — dito inilalagay ng staff,
  * binabasa ng app sa `/api/app/club` ng site.
  *
- * KAPAREHO ng `camsuruptowngolf/src/lib/club-content-db.ts` ang SCHEMA at ang
- * mga listahan sa ibaba. Pareho silang gumagawa ng table kung wala pa (para
- * gumana ang admin kahit hindi pa nabubuksan ng app), kaya baguhin nang sabay.
+ * Firestore: `club_events/{id}` at `club_offers/{id}`, numero ang `id` (galing
+ * sa `_counters`). KAPAREHO ng `camsuruptowngolf/src/lib/club-content-db.ts`
+ * ang mga field at ang mga listahan sa ibaba, kaya baguhin nang sabay.
  */
 
 export const EVENT_KINDS = ["Tournament", "Social", "Clinic"] as const;
@@ -35,50 +35,9 @@ export type ClubOffer = {
   createdAt: string;
 };
 
-const SCHEMA = [
-  `CREATE TABLE IF NOT EXISTS club_events (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    date        TEXT    NOT NULL,
-    time        TEXT    NOT NULL,
-    kind        TEXT    NOT NULL,
-    title       TEXT    NOT NULL,
-    detail      TEXT    NOT NULL,
-    image       TEXT    NOT NULL,
-    created_at  TEXT    NOT NULL
-  )`,
-  "CREATE INDEX IF NOT EXISTS club_events_date ON club_events(date)",
-  `CREATE TABLE IF NOT EXISTS club_offers (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    eyebrow     TEXT    NOT NULL,
-    title       TEXT    NOT NULL,
-    text        TEXT    NOT NULL,
-    code        TEXT    NOT NULL,
-    image       TEXT    NOT NULL,
-    ends_on     TEXT,
-    created_at  TEXT    NOT NULL
-  )`,
-];
-
-let ready: Promise<void> | null = null;
-
-/** `null` kapag lokal at wala pa ang database file ng site (tingnan ang db.ts). */
-async function connection(): Promise<Client | null> {
-  const client = db("inquiries");
-  if (!client) return null;
-  ready ??= client
-    .batch(SCHEMA, "write")
-    .then(() => undefined)
-    .catch((error) => {
-      ready = null;
-      throw error;
-    });
-  await ready;
-  return client;
-}
-
 const str = (value: unknown) => (value == null ? "" : String(value));
 
-function toEvent(row: Row): ClubEvent {
+function toEvent(row: DocumentData): ClubEvent {
   return {
     id: Number(row.id),
     date: str(row.date),
@@ -91,7 +50,7 @@ function toEvent(row: Row): ClubEvent {
   };
 }
 
-function toOffer(row: Row): ClubOffer {
+function toOffer(row: DocumentData): ClubOffer {
   return {
     id: Number(row.id),
     eyebrow: str(row.eyebrow),
@@ -105,57 +64,73 @@ function toOffer(row: Row): ClubOffer {
 }
 
 export async function listClubContent(): Promise<{ events: ClubEvent[]; offers: ClubOffer[]; available: boolean }> {
-  const client = await connection();
-  if (!client) return { events: [], offers: [], available: false };
-  const [events, offers] = await client.batch(
-    ["SELECT * FROM club_events ORDER BY date DESC, time DESC LIMIT 300", "SELECT * FROM club_offers ORDER BY id DESC LIMIT 100"],
-    "read",
-  );
-  return { events: events.rows.map(toEvent), offers: offers.rows.map(toOffer), available: true };
+  const [events, offers] = await Promise.all([
+    db().collection("club_events").orderBy("date", "desc").limit(300).get(),
+    db().collection("club_offers").orderBy("id", "desc").limit(100).get(),
+  ]);
+  /* Petsa ang inuuna ng Firestore; ang oras sa loob ng araw ay dito na
+     inaayos (para hindi na kailangan ng composite index). */
+  const sortedEvents = events.docs
+    .map((doc) => toEvent(rowOf(doc)))
+    .sort((a, b) => (a.date === b.date ? b.time.localeCompare(a.time) : b.date.localeCompare(a.date)));
+  return { events: sortedEvents, offers: offers.docs.map((doc) => toOffer(rowOf(doc))), available: true };
 }
 
 export type NewEvent = Omit<ClubEvent, "id" | "createdAt">;
 export type NewOffer = Omit<ClubOffer, "id" | "createdAt">;
 
 export async function createEvent(input: NewEvent): Promise<boolean> {
-  const client = await connection();
-  if (!client) return false;
-  await client.execute({
-    sql: "INSERT INTO club_events (date, time, kind, title, detail, image, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    args: [input.date, input.time, input.kind, input.title, input.detail, input.image, new Date().toISOString()],
-  });
+  const id = await nextId("club_events");
+  await db()
+    .collection("club_events")
+    .doc(String(id))
+    .create({
+      id,
+      date: input.date,
+      time: input.time,
+      kind: input.kind,
+      title: input.title,
+      detail: input.detail,
+      image: input.image,
+      created_at: new Date().toISOString(),
+    });
   return true;
 }
 
 export async function createOffer(input: NewOffer): Promise<boolean> {
-  const client = await connection();
-  if (!client) return false;
-  await client.execute({
-    sql: "INSERT INTO club_offers (eyebrow, title, text, code, image, ends_on, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-    args: [input.eyebrow, input.title, input.text, input.code, input.image, input.endsOn, new Date().toISOString()],
-  });
+  const id = await nextId("club_offers");
+  await db()
+    .collection("club_offers")
+    .doc(String(id))
+    .create({
+      id,
+      eyebrow: input.eyebrow,
+      title: input.title,
+      text: input.text,
+      code: input.code,
+      image: input.image,
+      ends_on: input.endsOn,
+      created_at: new Date().toISOString(),
+    });
   return true;
 }
 
 export async function deleteClubContent(type: "event" | "offer", id: number): Promise<boolean> {
-  const client = await connection();
-  if (!client) return false;
-  const table = type === "event" ? "club_events" : "club_offers";
-  const result = await client.execute({ sql: `DELETE FROM ${table} WHERE id = ?`, args: [id] });
-  return result.rowsAffected > 0;
+  const ref = db()
+    .collection(type === "event" ? "club_events" : "club_offers")
+    .doc(String(id));
+  if (!(await ref.get()).exists) return false;
+  await ref.delete();
+  return true;
 }
 
 /**
- * Push sa lahat ng phone na naka-sign-in sa app (`app_push_tokens` ng site,
- * nasa members store). Ilan ang naabot ang ibinabalik; 0 kapag wala pang
- * phone na nakarehistro.
+ * Push sa lahat ng phone na naka-sign-in sa app (`app_push_tokens` ng site).
+ * Ilan ang naabot ang ibinabalik; 0 kapag wala pang phone na nakarehistro.
  */
 export async function notifyAllMembers(message: { title: string; body: string; url?: string }): Promise<number> {
-  const client = db("members");
-  if (!client) return 0;
-  const exists = await client.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'app_push_tokens'");
-  if (exists.rows.length === 0) return 0;
-  const tokens = (await client.execute("SELECT token FROM app_push_tokens")).rows.map((row) => String(row.token));
+  const snap = await db().collection("app_push_tokens").get();
+  const tokens = snap.docs.map((doc) => String(doc.get("token") ?? doc.id));
   /* Hanggang 100 mensahe bawat tawag sa Expo. */
   let sent = 0;
   for (let i = 0; i < tokens.length; i += 100) {

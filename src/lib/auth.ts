@@ -1,4 +1,4 @@
-import type { Client, Row } from "@libsql/client";
+import type { DocumentData } from "firebase-admin/firestore";
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import { db } from "./db.ts";
 import type { Admin } from "./types.ts";
@@ -6,12 +6,18 @@ import type { Admin } from "./types.ts";
 /**
  * Mga admin account at session ng admin dashboard.
  *
- * Hiwalay sa mga miyembro (sariling `admins` table — sa Turso, o sa
- * `admin-camsuruptowngolf/data/admin.sqlite` kapag lokal), kaya hindi
- * kailanman makakapag-login sa admin ang isang miyembro.
+ * Hiwalay sa mga miyembro (sariling `admins` collection sa Firestore), kaya
+ * hindi kailanman makakapag-login sa admin ang isang miyembro.
  *
  * Kapareho ng members-db ang paraan: scrypt na may sariling salt ang bawat
  * password, at SHA-256 lang ng session token ang nasa database.
+ *
+ *   admins/{id}                 id, username, username_lower, name,
+ *                               password_hash, created_at, last_login_at
+ *   admin_sessions/{token_hash} admin_id, created_at, expires_at
+ *
+ * Walang UNIQUE sa Firestore: sa loob ng transaction sinusuri ang
+ * `username_lower` bago gumawa, kaya hindi makakalusot ang dalawang sabay.
  *
  * NAKALIMUTAN ANG PASSWORD:  npm run reset-password
  */
@@ -32,48 +38,22 @@ type AdminRow = {
   last_login_at: string | null;
 };
 
-/* Isang beses lang bawat process ang paggawa ng mga table. */
-const cache = globalThis as unknown as { __adminSchema?: Promise<void> };
+const admins = () => db().collection("admins");
+const sessions = () => db().collection("admin_sessions");
 
-async function adminDb(): Promise<Client> {
-  const client = db("admin");
-  cache.__adminSchema ??= client
-    .executeMultiple(
-      `
-      PRAGMA foreign_keys = ON;
-      CREATE TABLE IF NOT EXISTS admins (
-        id             INTEGER PRIMARY KEY AUTOINCREMENT,
-        username       TEXT    NOT NULL UNIQUE COLLATE NOCASE,
-        name           TEXT    NOT NULL,
-        password_hash  TEXT    NOT NULL,
-        created_at     TEXT    NOT NULL,
-        last_login_at  TEXT
-      );
-      CREATE TABLE IF NOT EXISTS admin_sessions (
-        token_hash  TEXT    PRIMARY KEY,
-        admin_id    INTEGER NOT NULL REFERENCES admins(id) ON DELETE CASCADE,
-        created_at  TEXT    NOT NULL,
-        expires_at  TEXT    NOT NULL
-      );
-    `,
-    )
-    .catch((error: unknown) => {
-      /* Subukan ulit sa susunod na request kapag pumalya (hal. walang token). */
-      cache.__adminSchema = undefined;
-      throw error;
-    });
-  await cache.__adminSchema;
-  return client;
-}
-
-const toRow = (row: Row): AdminRow => ({
-  id: Number(row.id),
-  username: String(row.username),
-  name: String(row.name),
-  password_hash: String(row.password_hash),
-  created_at: String(row.created_at),
-  last_login_at: row.last_login_at === null || row.last_login_at === undefined ? null : String(row.last_login_at),
+const toRow = (data: DocumentData): AdminRow => ({
+  id: Number(data.id),
+  username: String(data.username),
+  name: String(data.name),
+  password_hash: String(data.password_hash),
+  created_at: String(data.created_at),
+  last_login_at: data.last_login_at === null || data.last_login_at === undefined ? null : String(data.last_login_at),
 });
+
+async function findByUsername(username: string): Promise<AdminRow | undefined> {
+  const snap = await admins().where("username_lower", "==", username.toLowerCase()).limit(1).get();
+  return snap.empty ? undefined : toRow(snap.docs[0].data());
+}
 
 /* ---------- Password ---------- */
 
@@ -111,67 +91,68 @@ export function passwordProblem(password: unknown): string | null {
 const toAdmin = (row: AdminRow): Admin => ({ id: row.id, username: row.username, name: row.name, lastLoginAt: row.last_login_at });
 
 export async function adminCount(): Promise<number> {
-  const result = await (await adminDb()).execute("SELECT COUNT(*) AS n FROM admins");
-  return Number(result.rows[0]?.n ?? 0);
+  return (await admins().count().get()).data().count;
 }
 
 /**
  * `null` kapag may account na ang username. Sa `firstOnly`, `null` din kapag
- * may admin na — iisang statement, kaya hindi makakalusot ang dalawang sabay
+ * may admin na — iisang transaction, kaya hindi makakalusot ang dalawang sabay
  * na setup.
  */
 export async function createAdmin(
   { username, name, password }: { username: string; name: string; password: string },
   { firstOnly = false } = {},
 ): Promise<Admin | null> {
-  try {
-    const result = await (
-      await adminDb()
-    ).execute({
-      sql: `INSERT INTO admins (username, name, password_hash, created_at) SELECT ?, ?, ?, ?
-             WHERE ? = 0 OR NOT EXISTS (SELECT 1 FROM admins)`,
-      args: [username, name, hashPassword(password), new Date().toISOString(), firstOnly ? 1 : 0],
+  const passwordHash = hashPassword(password);
+  const counter = db().collection("_counters").doc("admins");
+  return db().runTransaction(async (tx) => {
+    /* Lahat ng pagbasa muna, bago ang anumang pagsulat (patakaran ng Firestore). */
+    const [taken, any, count] = await Promise.all([
+      tx.get(admins().where("username_lower", "==", username.toLowerCase()).limit(1)),
+      firstOnly ? tx.get(admins().limit(1)) : Promise.resolve(null),
+      tx.get(counter),
+    ]);
+    if (!taken.empty || (any && !any.empty)) return null;
+    const id = Number(count.get("value") ?? 0) + 1;
+    tx.set(counter, { value: id });
+    tx.create(admins().doc(String(id)), {
+      id,
+      username,
+      username_lower: username.toLowerCase(),
+      name,
+      password_hash: passwordHash,
+      created_at: new Date().toISOString(),
+      last_login_at: null,
     });
-    if (result.rowsAffected === 0) return null;
-    return { id: Number(result.lastInsertRowid), username, name, lastLoginAt: null };
-  } catch (error) {
-    if (error instanceof Error && /UNIQUE/.test(error.message)) return null;
-    throw error;
-  }
+    return { id, username, name, lastLoginAt: null };
+  });
 }
 
 /** Bagong password at tanggal lahat ng session. `false` kapag walang ganoong username. */
 export async function setAdminPassword(username: string, password: string): Promise<boolean> {
-  const client = await adminDb();
-  const found = await client.execute({ sql: "SELECT id FROM admins WHERE username = ?", args: [username] });
-  const row = found.rows[0];
+  const row = await findByUsername(username);
   if (!row) return false;
-  const id = Number(row.id);
-  await client.batch(
-    [
-      { sql: "UPDATE admins SET password_hash = ? WHERE id = ?", args: [hashPassword(password), id] },
-      { sql: "DELETE FROM admin_sessions WHERE admin_id = ?", args: [id] },
-    ],
-    "write",
-  );
+  const batch = db().batch();
+  batch.update(admins().doc(String(row.id)), { password_hash: hashPassword(password) });
+  const own = await sessions().where("admin_id", "==", row.id).get();
+  for (const doc of own.docs) batch.delete(doc.ref);
+  await batch.commit();
   return true;
 }
 
 export async function listAdmins(): Promise<Admin[]> {
-  const result = await (await adminDb()).execute("SELECT * FROM admins ORDER BY id");
-  return result.rows.map((row) => toAdmin(toRow(row)));
+  const snap = await admins().orderBy("id").get();
+  return snap.docs.map((doc) => toAdmin(toRow(doc.data())));
 }
 
 export async function authenticate(username: string, password: string): Promise<Admin | null> {
-  const client = await adminDb();
-  const found = await client.execute({ sql: "SELECT * FROM admins WHERE username = ?", args: [username] });
-  const row = found.rows[0] ? toRow(found.rows[0]) : undefined;
+  const row = await findByUsername(username);
   if (!row) {
     verifyPassword(password, (dummyHash ??= hashPassword(randomBytes(16).toString("hex"))));
     return null;
   }
   if (!verifyPassword(password, row.password_hash)) return null;
-  await client.execute({ sql: "UPDATE admins SET last_login_at = ? WHERE id = ?", args: [new Date().toISOString(), row.id] });
+  await admins().doc(String(row.id)).update({ last_login_at: new Date().toISOString() });
   /* Ang naunang pag-login ang ipinapakita ("Last sign-in"), hindi ang ngayon. */
   return toAdmin(row);
 }
@@ -184,35 +165,29 @@ export async function createSession(adminId: number): Promise<string> {
   const token = randomBytes(32).toString("base64url");
   const now = new Date();
   const expiresAt = new Date(now.getTime() + SESSION_HOURS * 3_600_000);
-  await (
-    await adminDb()
-  ).batch(
-    [
-      { sql: "DELETE FROM admin_sessions WHERE expires_at < ?", args: [now.toISOString()] },
-      {
-        sql: "INSERT INTO admin_sessions (token_hash, admin_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-        args: [sha256(token), adminId, now.toISOString(), expiresAt.toISOString()],
-      },
-    ],
-    "write",
-  );
+  const batch = db().batch();
+  /* Linis ng mga lumang session (hanggang 100 bawat pag-login). */
+  const expired = await sessions().where("expires_at", "<", now.toISOString()).limit(100).get();
+  for (const doc of expired.docs) batch.delete(doc.ref);
+  batch.set(sessions().doc(sha256(token)), {
+    admin_id: adminId,
+    created_at: now.toISOString(),
+    expires_at: expiresAt.toISOString(),
+  });
+  await batch.commit();
   return token;
 }
 
 export async function adminFromSession(token: string | undefined): Promise<Admin | null> {
   if (!token) return null;
-  const result = await (
-    await adminDb()
-  ).execute({
-    sql: `SELECT a.* FROM admin_sessions s JOIN admins a ON a.id = s.admin_id
-           WHERE s.token_hash = ? AND s.expires_at > ?`,
-    args: [sha256(token), new Date().toISOString()],
-  });
-  return result.rows[0] ? toAdmin(toRow(result.rows[0])) : null;
+  const session = await sessions().doc(sha256(token)).get();
+  if (!session.exists || String(session.get("expires_at")) <= new Date().toISOString()) return null;
+  const admin = await admins().doc(String(session.get("admin_id"))).get();
+  return admin.exists ? toAdmin(toRow(admin.data()!)) : null;
 }
 
 export async function deleteSession(token: string | undefined): Promise<void> {
-  if (token) await (await adminDb()).execute({ sql: "DELETE FROM admin_sessions WHERE token_hash = ?", args: [sha256(token)] });
+  if (token) await sessions().doc(sha256(token)).delete();
 }
 
 /* ---------- Limit sa maling pag-login ---------- */

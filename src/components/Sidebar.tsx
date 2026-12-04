@@ -65,6 +65,10 @@ export default function Sidebar() {
         <Link href="/club-content" aria-current={pathname === "/club-content" ? "page" : undefined}>
           <Icon.content size={18} /> Events &amp; offers
         </Link>
+        <div className="nav-label">Website</div>
+        <Link href="/hero-videos" aria-current={pathname === "/hero-videos" ? "page" : undefined}>
+          <Icon.video size={18} /> Hero video
+        </Link>
       </nav>
       <div className="side-foot">
         <div className="who">

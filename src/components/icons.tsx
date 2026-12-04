@@ -63,6 +63,12 @@ export const Icon = {
       <path d="M3 10h18M8 3v4M16 3v4" />
     </Svg>
   ),
+  video: ({ size }: IconProps) => (
+    <Svg size={size}>
+      <rect x="2" y="5" width="15" height="14" rx="2" />
+      <path d="M17 10l5-3v10l-5-3z" />
+    </Svg>
+  ),
   search: ({ size }: IconProps) => (
     <Svg size={size}>
       <circle cx="11" cy="11" r="7" />

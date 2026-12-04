@@ -5,9 +5,8 @@ import { listAdmins, passwordProblem, setAdminPassword } from "../src/lib/auth.t
  * Bagong password para sa admin na nakalimutan ang dati:
  *   npm run reset-password
  * Hindi lumalabas sa screen ang tina-type na password.
- * Kapag may TURSO_DATABASE_URL sa .env.local, ang account sa Turso ang
- * napapalitan (iyon ang ginagamit ng dashboard sa Vercel); kung wala, ang
- * lokal na data/admin.sqlite.
+ * Ang account sa Firestore ang napapalitan (iisa ang ginagamit ng dashboard
+ * dito at sa Vercel). Kailangan ang firebase-service-account.json sa folder.
  */
 
 function ask(question: string, { hidden = false } = {}): Promise<string> {
@@ -56,5 +55,5 @@ if (!(await setAdminPassword(username, password))) {
   process.exit(1);
 }
 console.log(`\n  Napalitan na ang password ni ${username}. Mag-login ulit sa dashboard.\n`);
-/* Isinasara ang koneksyon sa Turso para makalabas agad. */
+/* Isinasara ang koneksyon sa Firestore para makalabas agad. */
 process.exit(0);

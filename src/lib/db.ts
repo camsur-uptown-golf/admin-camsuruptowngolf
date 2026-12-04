@@ -1,106 +1,77 @@
-import { createClient, type Client } from "@libsql/client";
-import { existsSync, mkdirSync } from "node:fs";
+import { cert, getApps, initializeApp, type App, type ServiceAccount } from "firebase-admin/app";
+import { getFirestore, type DocumentData, type Firestore } from "firebase-admin/firestore";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 
 /**
- * Iisang database ng website, mobile app at admin.
+ * Iisang database ng website, mobile app at admin: Firebase Firestore
+ * (project `camsur-uptown-golf-e6baf`, Tokyo `asia-northeast1`).
  *
- *   - May TURSO_DATABASE_URL (Vercel, o lokal na naka-.env.local): lahat ng
- *     "store" ay nasa iisang Turso database — magkakaiba ang pangalan ng mga
- *     table, kaya walang nagbabanggaan.
- *   - Wala (offline sa computer na ito): ang dating mga lokal na file.
- *       admin                         → data/admin.sqlite ng folder na ito
- *       inquiries/members/reservations → SQLite ng site sa katabing folder
+ * Kapareho ng mga dating table ang pangalan ng mga collection at ng mga field
+ * (hal. `tee_reservations`, `created_at`), kaya pareho ang basa ng site at
+ * admin. Numero pa rin ang `id` ng bawat record — galing sa `_counters` (tingnan
+ * ang `nextId`), at iyon din ang ID ng document (`"12"`).
  *
- *   Documents/
- *     camsuruptowngolf/        ← ang site (dito ang data/)
- *     admin-camsuruptowngolf/  ← ito
- *
- * Kung nasa ibang lugar ang site:  SITE_DATA_DIR=/path/sa/site/data npm run dev
- *
- * Async ang lahat (libsql), kaya `await` ang bawat tawag.
+ * Saan galing ang susi (service account), sa ganitong pagkakasunod:
+ *   1. FIRESTORE_EMULATOR_HOST  → lokal na emulator, walang susi
+ *   2. FIREBASE_SERVICE_ACCOUNT → ang JSON mismo, o naka-base64 (Vercel)
+ *   3. firebase-service-account.json sa folder na ito (lokal; naka-gitignore)
  */
-export type SiteStore = "inquiries" | "members" | "reservations";
-export type Store = "admin" | SiteStore;
 
-const SITE_FILES: Record<SiteStore, string> = {
-  inquiries: "camsuruptown.sqlite",
-  members: "members.sqlite",
-  reservations: "reservations.sqlite",
-};
+const PROJECT_ID = "camsur-uptown-golf-e6baf";
+const KEY_FILE = path.join(/*turbopackIgnore: true*/ process.cwd(), "firebase-service-account.json");
 
-const ADMIN_DATA_DIR = path.join(/*turbopackIgnore: true*/ process.cwd(), "data");
-/* Nasa labas ng proyekto ang datos ng site, kaya hindi ito sinusundan ng bundler. */
-export const SITE_DATA_DIR = path.resolve(
-  /*turbopackIgnore: true*/ process.env.SITE_DATA_DIR || path.join(process.cwd(), "..", "camsuruptowngolf", "data"),
-);
-
-/* Isang client bawat URL, nakaimbak sa globalThis para hindi dumami sa hot reload. */
-const cache = globalThis as unknown as { __adminDbClients?: Map<string, Client> };
-const clients = (cache.__adminDbClients ??= new Map());
-
-/**
- * Ang TURSO_* na galing sa Vercel o sa .env.local, nilinis: madalas sumama sa
- * pag-paste ang espasyo o bagong linya sa dulo, ang mga quote, o ang mismong
- * "TURSO_AUTH_TOKEN=" — at sa alinman sa mga iyon ay tinatanggihan ng Turso
- * ang token ("Server returned HTTP status 400").
- */
-function envValue(name: "TURSO_DATABASE_URL" | "TURSO_AUTH_TOKEN"): string | undefined {
-  let value = process.env[name]?.trim();
-  if (!value) return undefined;
-  if (value.startsWith(`${name}=`)) value = value.slice(name.length + 1).trim();
-  value = value.replace(/^(['"])(.*)\1$/, "$2").trim();
-  return value || undefined;
-}
-
-/* Minsan lang, sa unang koneksyon: makikita sa Vercel Logs kung ano ang
-   nabasa — host at haba lang, hindi ang token mismo. */
-let described = false;
-function describeTurso(url: string, token: string | undefined) {
-  if (described) return;
-  described = true;
-  let host = "(hindi URL)";
-  try {
-    host = new URL(url).host;
-  } catch {}
-  const parts = token?.split(".").length ?? 0;
-  console.info(
-    `[db] Turso: host=${host}, token=${token ? `${token.length} chars, ${parts === 3 ? "mukhang JWT" : "HINDI mukhang JWT"}` : "WALA"}`,
+function serviceAccount(): ServiceAccount {
+  const raw = process.env.FIREBASE_SERVICE_ACCOUNT?.trim();
+  if (raw) {
+    const json = raw.startsWith("{") ? raw : Buffer.from(raw, "base64").toString("utf8");
+    return JSON.parse(json) as ServiceAccount;
+  }
+  if (existsSync(/*turbopackIgnore: true*/ KEY_FILE)) {
+    return JSON.parse(readFileSync(/*turbopackIgnore: true*/ KEY_FILE, "utf8")) as ServiceAccount;
+  }
+  throw new Error(
+    "[db] Walang Firebase key: ilagay ang FIREBASE_SERVICE_ACCOUNT (Vercel) o ang firebase-service-account.json sa folder ng admin.",
   );
 }
 
-export function usingTurso(): boolean {
-  return Boolean(envValue("TURSO_DATABASE_URL"));
+function app(): App {
+  const existing = getApps()[0];
+  if (existing) return existing;
+  if (process.env.FIRESTORE_EMULATOR_HOST) return initializeApp({ projectId: PROJECT_ID });
+  return initializeApp({ credential: cert(serviceAccount()) });
+}
+
+/* Isang Firestore bawat process, nakaimbak sa globalThis para hindi dumami sa hot reload. */
+const cache = globalThis as unknown as { __adminFirestore?: Firestore };
+
+export function db(): Firestore {
+  if (!cache.__adminFirestore) {
+    const firestore = getFirestore(app());
+    /* Ang `undefined` sa isang field ay nilalaktawan sa halip na mag-error. */
+    firestore.settings({ ignoreUndefinedProperties: true });
+    cache.__adminFirestore = firestore;
+  }
+  return cache.__adminFirestore;
 }
 
 /**
- * Ang client ng isang store. Para sa datos ng site na lokal na file: `null`
- * kapag wala pa ang file — hindi ito ginagawa rito, dahil ang site ang
- * may-ari ng schema (walang laman ang listahan sa halip na mag-error).
+ * Susunod na numerong ID ng isang collection — kapalit ng AUTOINCREMENT.
+ * Sa loob ng transaction, kaya walang dalawang record na magkapareho ng ID
+ * kahit sabay ang pagsulat. Ang tumatawag ang gumagawa ng document.
  */
-export function db(store: "admin"): Client;
-export function db(store: SiteStore): Client | null;
-export function db(store: Store): Client | null {
-  const remote = envValue("TURSO_DATABASE_URL");
-  let url: string;
-  if (remote) {
-    url = remote;
-  } else if (store === "admin") {
-    mkdirSync(/*turbopackIgnore: true*/ ADMIN_DATA_DIR, { recursive: true });
-    url = `file:${path.join(/*turbopackIgnore: true*/ ADMIN_DATA_DIR, "admin.sqlite")}`;
-  } else {
-    /* Lokal lang ang mga file na ito, kaya hindi isinasama sa build. */
-    const file = path.join(/*turbopackIgnore: true*/ SITE_DATA_DIR, SITE_FILES[store]);
-    if (!existsSync(/*turbopackIgnore: true*/ file)) return null;
-    url = `file:${file}`;
-  }
-  const existing = clients.get(url);
-  if (existing) return existing;
-  const authToken = envValue("TURSO_AUTH_TOKEN");
-  if (remote) describeTurso(url, authToken);
-  const client = createClient(remote ? { url, authToken } : { url });
-  /* Lokal: sabay na sumusulat ang site, kaya maghintay nang kaunti kapag naka-lock. */
-  if (!remote) client.execute("PRAGMA busy_timeout = 3000").catch(() => {});
-  clients.set(url, client);
-  return client;
+export async function nextId(collection: string): Promise<number> {
+  const counter = db().collection("_counters").doc(collection);
+  return db().runTransaction(async (tx) => {
+    const snap = await tx.get(counter);
+    const id = Number(snap.get("value") ?? 0) + 1;
+    tx.set(counter, { value: id });
+    return id;
+  });
+}
+
+/** Ang laman ng document, kasama ang `id` (numero kung numero ang document ID). */
+export function rowOf(doc: { id: string; data(): DocumentData | undefined }): DocumentData {
+  const data = doc.data() ?? {};
+  return { ...data, id: data.id ?? (/^\d+$/.test(doc.id) ? Number(doc.id) : doc.id) };
 }

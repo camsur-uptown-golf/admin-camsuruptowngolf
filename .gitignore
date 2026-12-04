@@ -10,3 +10,7 @@ next-env.d.ts
 # Mga susi (Turso token, atbp.). Huwag i-commit.
 .env*
 !.env.example
+
+# Firebase service account key (sikreto, huwag i-commit)
+firebase-service-account.json
+*-firebase-adminsdk-*.json
